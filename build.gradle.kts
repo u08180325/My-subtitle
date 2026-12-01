@@ -13,6 +13,17 @@ android {
         versionCode = 1
         versionName = "0.1"
     }
+    signingConfigs {
+        create("my") {
+            storeFile = file("my.keystore")
+            storePassword = "mysub2026"
+            keyAlias = "mysub"
+            keyPassword = "mysub2026"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("my") }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
