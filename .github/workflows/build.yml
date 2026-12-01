@@ -18,11 +18,10 @@ jobs:
           gradle-version: "8.11.1"
       - name: 接受 SDK 授權
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-      - name: 保留固定簽章（之後更新可直接覆蓋安裝）
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: debug-keystore
+      - name: 從保險箱拿出簽章
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: echo "$KEYSTORE_B64" | base64 -d > my.keystore
       - name: 編譯
         run: gradle assembleDebug
       - name: 發布 APK
