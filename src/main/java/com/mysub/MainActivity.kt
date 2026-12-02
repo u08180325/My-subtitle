@@ -3,7 +3,9 @@ package com.mysub
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -17,6 +19,9 @@ import android.view.Gravity
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 
@@ -31,27 +36,25 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
         requestPermissions(perms.toTypedArray(), 1)
 
-        // 私人小筆記本：存金鑰和模型名稱
         val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
 
         val title = TextView(this)
         title.text = "我的字幕"
         title.textSize = 24f
 
-        // 金鑰輸入框（輸入的字會被遮住）
+        // ---------- 金鑰與模型 ----------
         val keyBox = EditText(this)
         keyBox.hint = "貼上 Gemini API 金鑰"
         keyBox.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         keyBox.setText(prefs.getString("key", ""))
         keyBox.addTextChangedListener(object : TextWatcher {
             override fun afterTextChanged(s: Editable?) {
-                prefs.edit().putString("key", s.toString().trim()).apply()  // 每次打字就自動存
+                prefs.edit().putString("key", s.toString().trim()).apply()
             }
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         })
 
-        // 模型名稱輸入框
         val modelBox = EditText(this)
         modelBox.hint = "模型名稱"
         modelBox.setText(prefs.getString("model", "gemini-3.5-flash-lite"))
@@ -63,6 +66,27 @@ class MainActivity : Activity() {
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         })
 
+        // ---------- 字幕外觀：預覽 ----------
+        val preview = TextView(this)
+        preview.text = "This is a preview\n這是字幕預覽"
+        preview.setTextColor(Color.WHITE)
+        preview.gravity = Gravity.CENTER
+        preview.setPadding(40, 20, 40, 20)
+
+        val previewBox = LinearLayout(this)          // 灰色底板，讓半透明黑底看得出來
+        previewBox.setBackgroundColor(Color.GRAY)
+        previewBox.gravity = Gravity.CENTER
+        previewBox.setPadding(20, 40, 20, 40)
+        previewBox.addView(preview)
+
+        // 依照目前設定，更新預覽的字級和底色
+        val updatePreview = {
+            preview.textSize = prefs.getInt("size", 20).toFloat()
+            preview.setBackgroundColor(Color.argb(prefs.getInt("bg", 55) * 255 / 100, 0, 0, 0))
+        }
+        updatePreview()
+
+        // ---------- 按鈕 ----------
         val permButton = Button(this)
         permButton.text = "① 允許顯示在其他 App 上層"
         permButton.setOnClickListener {
@@ -91,9 +115,9 @@ class MainActivity : Activity() {
             stopService(Intent(this, OverlayService::class.java))
         }
 
+        // ---------- 排版 ----------
         val layout = LinearLayout(this)
         layout.orientation = LinearLayout.VERTICAL
-        layout.gravity = Gravity.CENTER
         layout.setPadding(60, 60, 60, 60)
         layout.addView(title)
         layout.addView(keyBox)
@@ -101,7 +125,52 @@ class MainActivity : Activity() {
         layout.addView(permButton)
         layout.addView(startButton)
         layout.addView(stopButton)
-        setContentView(layout)
+
+        val styleTitle = TextView(this)
+        styleTitle.text = "\n字幕外觀"
+        styleTitle.textSize = 18f
+        layout.addView(styleTitle)
+        layout.addView(previewBox)
+
+        addSlider(layout, prefs, "字級", "size", 20, 14, 34, "sp", updatePreview)
+        addSlider(layout, prefs, "底色深淺", "bg", 55, 0, 90, "%", updatePreview)
+
+        val bilingual = Switch(this)
+        bilingual.text = "雙語字幕（原文在上、中文在下）"
+        bilingual.isChecked = prefs.getBoolean("bilingual", true)
+        bilingual.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean("bilingual", checked).apply()
+        }
+        layout.addView(bilingual)
+
+        val scroll = ScrollView(this)       // 讓畫面可以上下滑動
+        scroll.addView(layout)
+        setContentView(scroll)
+    }
+
+    // 做一條滑桿：左邊是標題和目前數值，拖動時自動存進小筆記本
+    private fun addSlider(
+        parent: LinearLayout, prefs: SharedPreferences, label: String, key: String,
+        def: Int, min: Int, max: Int, unit: String, onChange: () -> Unit
+    ) {
+        val tv = TextView(this)
+        tv.text = "$label：${prefs.getInt(key, def)}$unit"
+
+        val bar = SeekBar(this)
+        bar.max = max - min                              // 滑桿本身從 0 開始，所以要減掉最小值
+        bar.progress = prefs.getInt(key, def) - min
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, progress: Int, fromUser: Boolean) {
+                val value = progress + min
+                prefs.edit().putInt(key, value).apply()
+                tv.text = "$label：$value$unit"
+                onChange()
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        parent.addView(tv)
+        parent.addView(bar)
     }
 
     private fun askCapture() {
