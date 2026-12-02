@@ -17,10 +17,18 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Base64
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
 
 class OverlayService : Service() {
@@ -30,16 +38,17 @@ class OverlayService : Service() {
     private var projection: MediaProjection? = null
     private var recorder: AudioRecord? = null
     @Volatile private var capturing = false
-    private val mainHandler = Handler(Looper.getMainLooper())  // 用來請主執行緒做事
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // 待辨識的聲音小段排隊區：抓聲音的幫手放進去，寄信的幫手拿出來
+    private val jobs = LinkedBlockingQueue<ByteArray>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    // 每次按「開啟」都會執行這裡
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startAsForeground()                    // 1. 先變成前景服務（規定要在拿聲音之前）
-        if (subtitle == null) showSubtitle()   // 2. 顯示字幕框
+        startAsForeground()
+        if (subtitle == null) showSubtitle()
 
-        // 3. 拿出使用者同意的「擷取授權」
         val code = intent?.getIntExtra("code", 0) ?: 0
         val data = intent?.getParcelableExtra<Intent>("data")
         if (data == null) {
@@ -60,18 +69,17 @@ class OverlayService : Service() {
         val notification = Notification.Builder(this, "subtitle")
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .setContentTitle("我的字幕")
-            .setContentText("正在擷取影片聲音")
+            .setContentText("字幕執行中")
             .build()
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
     }
 
-    // 開始擷取別的 App 正在播放的聲音
     private fun startCapture(code: Int, data: Intent) {
-        stopCapture()  // 如果之前有在抓，先停掉
+        stopCapture()
+        jobs.clear()
 
         val mpm = getSystemService(MediaProjectionManager::class.java)
         val mp = mpm.getMediaProjection(code, data)
-        // 使用者從通知欄按「停止分享」時，我們也跟著關掉
         mp.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 if (projection === mp) stopSelf()
@@ -79,13 +87,11 @@ class OverlayService : Service() {
         }, mainHandler)
         projection = mp
 
-        // 要抓哪些聲音：影片、遊戲、其他
         val config = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
             .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
             .build()
-        // 聲音格式：每秒 16000 個數字、單聲道
         val format = AudioFormat.Builder()
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setSampleRate(16000)
@@ -101,40 +107,107 @@ class OverlayService : Service() {
         capturing = true
         setText("🎧 等待影片聲音…")
 
-        // 開一個幫手（執行緒），專門一直抓聲音
+        // 幫手 1：一直抓聲音，在停頓處切段
         Thread {
-            val buffer = ShortArray(1600)  // 每次抓 0.1 秒（1600 個數字）
-            var silentCount = 0
+            val buffer = ShortArray(1600)               // 每次抓 0.1 秒
+            val pcm = ByteArrayOutputStream()           // 目前累積的聲音
+            var totalMs = 0                             // 累積了多久
+            var silentMs = 0                            // 最近連續安靜了多久
+            var voicedMs = 0                            // 累積的段落裡，有聲音的總時間
             try {
                 while (capturing) {
                     val n = rec.read(buffer, 0, buffer.size)
                     if (n <= 0) continue
 
-                    // 算出這 0.1 秒的平均音量
                     var sum = 0.0
                     for (i in 0 until n) {
-                        val s = buffer[i].toDouble()
-                        sum += s * s
+                        val s = buffer[i].toInt()
+                        sum += s.toDouble() * s
+                        pcm.write(s and 0xff)           // 每個數字拆成 2 個位元組存起來
+                        pcm.write((s shr 8) and 0xff)
                     }
                     val volume = sqrt(sum / n)
+                    val ms = n * 1000 / 16000
+                    totalMs += ms
+                    if (volume > 350) { voicedMs += ms; silentMs = 0 } else silentMs += ms
 
-                    // 連續 5 秒完全沒聲音 → 提示
-                    silentCount = if (volume < 1) silentCount + 1 else 0
-                    val text = if (silentCount > 50) "🔇 沒收到聲音（影片暫停，或這個 App 禁止擷取）"
-                               else "🔊 " + bar(volume)
-
-                    mainHandler.post { subtitle?.text = text }  // 請主執行緒更新畫面
+                    // 切段時機：滿 2 秒且停頓 0.45 秒，或是已經累積 6 秒
+                    val cut = (totalMs >= 2000 && silentMs >= 450) || totalMs >= 6000
+                    if (cut) {
+                        if (voicedMs >= 300) {          // 整段都沒聲音就不寄，省額度
+                            while (jobs.size >= 2) jobs.poll()   // 來不及處理就丟掉最舊的，保持即時
+                            jobs.offer(pcm.toByteArray())
+                        }
+                        pcm.reset(); totalMs = 0; silentMs = 0; voicedMs = 0
+                    }
                 }
             } catch (e: Exception) {
-                // 停止時可能會出錯，忽略即可
+            }
+        }.start()
+
+        // 幫手 2：把排隊的聲音寄給 Gemini，收到文字就顯示
+        Thread {
+            while (capturing) {
+                val chunk = jobs.poll(500, TimeUnit.MILLISECONDS) ?: continue
+                val result = recognize(chunk)
+                if (result.isNotEmpty()) setText(result)
             }
         }.start()
     }
 
-    // 把音量變成長條，例如 ██████░░░░
-    private fun bar(volume: Double): String {
-        val level = (volume / 800).toInt().coerceIn(0, 10)
-        return "█".repeat(level) + "░".repeat(10 - level) + "  ${volume.toInt()}"
+    // 寄給 Gemini，回傳辨識出來的文字（出錯時回傳 ⚠️ 開頭的訊息）
+    private fun recognize(pcm: ByteArray): String {
+        val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+        val key = prefs.getString("key", "") ?: ""
+        val model = (prefs.getString("model", "") ?: "").ifEmpty { "gemini-3.5-flash-lite" }
+
+        val prompt = "請把這段聲音裡的對白逐字聽寫出來，只輸出文字，不要加任何說明。" +
+                "如果只有音樂或雜音，什麼都不要輸出。"
+
+        val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray()
+            .put(JSONObject().put("text", prompt))
+            .put(JSONObject().put("inline_data", JSONObject()
+                .put("mime_type", "audio/wav")
+                .put("data", Base64.encodeToString(toWav(pcm), Base64.NO_WRAP)))))))
+
+        return try {
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+            val c = url.openConnection() as HttpURLConnection
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.connectTimeout = 15000
+            c.readTimeout = 45000
+            c.setRequestProperty("Content-Type", "application/json")
+            c.setRequestProperty("x-goog-api-key", key)
+            c.outputStream.use { it.write(body.toString().toByteArray()) }
+
+            val code = c.responseCode
+            if (code != 200) {
+                return when (code) {
+                    429 -> "⚠️ 額度用完了（429），稍等一下再試"
+                    400, 403 -> "⚠️ 金鑰可能不對（$code），請檢查"
+                    404 -> "⚠️ 找不到模型「$model」，請檢查名稱"
+                    else -> "⚠️ Gemini 錯誤 $code"
+                }
+            }
+            val res = JSONObject(c.inputStream.bufferedReader().readText())
+            res.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")
+                ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text").orEmpty().trim()
+        } catch (e: Exception) {
+            if (capturing) "⚠️ 網路連線失敗" else ""
+        }
+    }
+
+    // 把純聲音數字，包上 44 個位元組的「檔頭」，變成 Gemini 看得懂的 WAV 檔
+    private fun toWav(pcm: ByteArray): ByteArray {
+        val o = ByteArrayOutputStream(pcm.size + 44)
+        fun int32(v: Int) { o.write(v and 0xff); o.write(v shr 8 and 0xff); o.write(v shr 16 and 0xff); o.write(v shr 24 and 0xff) }
+        fun int16(v: Int) { o.write(v and 0xff); o.write(v shr 8 and 0xff) }
+        o.write("RIFF".toByteArray()); int32(36 + pcm.size); o.write("WAVE".toByteArray())
+        o.write("fmt ".toByteArray()); int32(16); int16(1); int16(1)
+        int32(16000); int32(16000 * 2); int16(2); int16(16)
+        o.write("data".toByteArray()); int32(pcm.size); o.write(pcm)
+        return o.toByteArray()
     }
 
     private fun stopCapture() {
@@ -161,6 +234,7 @@ class OverlayService : Service() {
         text.setTextColor(Color.WHITE)
         text.setBackgroundColor(Color.argb(150, 0, 0, 0))
         text.setPadding(40, 20, 40, 20)
+        text.maxWidth = (resources.displayMetrics.widthPixels * 0.9).toInt()  // 字太長就換行，不超出螢幕
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
