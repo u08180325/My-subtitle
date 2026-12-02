@@ -239,11 +239,29 @@ class OverlayService : Service() {
         return o.toByteArray()
     }
 
-    // 顯示雙語字幕：原文在上（小、灰），中文在下（大、白）
        private fun showResult(orig: String, zh: String) {
+        // 每次顯示前，先去小筆記本看使用者的設定
+        val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+        val size = prefs.getInt("size", 20)
+        val bg = prefs.getInt("bg", 55)
+        val bilingual = prefs.getBoolean("bilingual", true)
+
         val sb = SpannableStringBuilder()
+        if (bilingual && orig.isNotEmpty()) {
+            sb.append(orig)
+            sb.setSpan(RelativeSizeSpan(0.75f), 0, orig.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(ForegroundColorSpan(Color.LTGRAY), 0, orig.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (zh.isNotEmpty()) sb.append("\n")
+        }
         sb.append(zh)
-        mainHandler.post { subtitle?.text = sb }
+
+        mainHandler.post {
+            subtitle?.let {
+                it.textSize = size.toFloat()
+                it.setBackgroundColor(Color.argb(bg * 255 / 100, 0, 0, 0))
+                it.text = sb
+            }
+        }
     }
 
     private fun stopCapture() {
