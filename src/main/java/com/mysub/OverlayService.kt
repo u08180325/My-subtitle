@@ -233,4 +233,208 @@ class OverlayService : Service() {
             }
             val res = JSONObject(c.inputStream.bufferedReader().readText())
             val text = res.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")
-                ?.optJSONArray("parts")?.optJ
+                ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text").orEmpty()
+
+            val start = text.indexOf('{')
+            val end = text.lastIndexOf('}')
+            if (start < 0 || end <= start) return Result("", "")
+            val j = JSONObject(text.substring(start, end + 1))
+            Result(j.optString("orig").trim(), j.optString("zh").trim())
+        } catch (e: Exception) {
+            if (capturing) Result("", "", "⚠️ 網路連線失敗") else Result("", "")
+        }
+    }
+
+    private fun toWav(pcm: ByteArray): ByteArray {
+        val o = ByteArrayOutputStream(pcm.size + 44)
+        fun int32(v: Int) { o.write(v and 0xff); o.write(v shr 8 and 0xff); o.write(v shr 16 and 0xff); o.write(v shr 24 and 0xff) }
+        fun int16(v: Int) { o.write(v and 0xff); o.write(v shr 8 and 0xff) }
+        o.write("RIFF".toByteArray()); int32(36 + pcm.size); o.write("WAVE".toByteArray())
+        o.write("fmt ".toByteArray()); int32(16); int16(1); int16(1)
+        int32(16000); int32(16000 * 2); int16(2); int16(16)
+        o.write("data".toByteArray()); int32(pcm.size); o.write(pcm)
+        return o.toByteArray()
+    }
+
+    // 顯示字幕（套用主畫面的外觀設定）
+    private fun showResult(orig: String, zh: String) {
+        val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+        val size = prefs.getInt("size", 20)
+        val bg = prefs.getInt("bg", 55)
+        val bilingual = prefs.getBoolean("bilingual", true)
+
+        val sb = SpannableStringBuilder()
+        if (bilingual && orig.isNotEmpty()) {
+            sb.append(orig)
+            sb.setSpan(RelativeSizeSpan(0.75f), 0, orig.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(ForegroundColorSpan(Color.LTGRAY), 0, orig.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (zh.isNotEmpty()) sb.append("\n")
+        }
+        sb.append(zh)
+
+        mainHandler.post {
+            subtitle?.let {
+                it.textSize = size.toFloat()
+                it.setBackgroundColor(Color.argb(bg * 255 / 100, 0, 0, 0))
+                it.text = sb
+            }
+        }
+    }
+
+    private fun stopCapture() {
+        capturing = false
+        recorder?.let {
+            try { it.stop() } catch (e: Exception) {}
+            it.release()
+        }
+        recorder = null
+        val old = projection
+        projection = null
+        old?.stop()
+    }
+
+    private fun setText(s: String) {
+        mainHandler.post { subtitle?.text = s }
+    }
+
+    // 暫停或繼續：字幕框跟著顯示／隱藏，按鈕換顏色
+    private fun setPaused(p: Boolean) {
+        paused = p
+        mainHandler.post {
+            subtitle?.visibility = if (p) View.GONE else View.VISIBLE
+            if (!p) subtitle?.text = "🎧 字幕繼續…"
+            updateBubble()
+        }
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    // 懸浮的「字」按鈕：點一下暫停／繼續，長按停止，可拖曳
+    private fun addBubble() {
+        val size = dp(48)
+        val v = TextView(this)
+        v.text = "字"
+        v.textSize = 19f
+        v.gravity = Gravity.CENTER
+        v.setTypeface(v.typeface, Typeface.BOLD)
+
+        val p = WindowManager.LayoutParams(
+            size, size,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        )
+        p.gravity = Gravity.TOP or Gravity.START
+        p.x = resources.displayMetrics.widthPixels - size           // 一開始貼在右邊
+        p.y = (resources.displayMetrics.heightPixels * 0.35).toInt()
+
+        val slop = ViewConfiguration.get(this).scaledTouchSlop      // 超過這個距離就算拖曳
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+        var longDone = false
+        val longPress = Runnable {                                  // 按住 0.7 秒 → 完全停止
+            longDone = true
+            stopSelf()
+        }
+
+        v.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX; downY = e.rawY
+                    startX = p.x; startY = p.y
+                    moved = false; longDone = false
+                    mainHandler.postDelayed(longPress, 700)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - downX
+                    val dy = e.rawY - downY
+                    if (!moved && (abs(dx) > slop || abs(dy) > slop)) {
+                        moved = true
+                        mainHandler.removeCallbacks(longPress)      // 在拖曳，就不算長按
+                    }
+                    if (moved) {
+                        p.x = (startX + dx).toInt()
+                        p.y = (startY + dy).toInt()
+                        windowManager.updateViewLayout(v, p)
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPress)
+                    if (!moved && !longDone && e.action == MotionEvent.ACTION_UP) {
+                        setPaused(!paused)                          // 單純點一下 → 切換暫停
+                    }
+                }
+            }
+            true
+        }
+
+        windowManager.addView(v, p)
+        bubble = v
+        updateBubble()
+    }
+
+    // 開著＝亮黃色，暫停＝灰色
+    private fun updateBubble() {
+        val v = bubble ?: return
+        val bg = GradientDrawable()
+        bg.shape = GradientDrawable.OVAL
+        bg.setColor(if (paused) Color.parseColor("#CC2B2B2B") else Color.parseColor("#E0A800"))
+        bg.setStroke(dp(2), Color.WHITE)
+        v.background = bg
+        v.setTextColor(if (paused) Color.WHITE else Color.BLACK)
+    }
+
+    private fun showSubtitle() {
+        windowManager = getSystemService(WindowManager::class.java)
+
+        val text = TextView(this)
+        text.textSize = 20f
+        text.setTextColor(Color.WHITE)
+        text.setBackgroundColor(Color.argb(150, 0, 0, 0))
+        text.setPadding(40, 20, 40, 20)
+        text.gravity = Gravity.CENTER
+        text.maxWidth = (resources.displayMetrics.widthPixels * 0.9).toInt()
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        )
+        params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        params.y = 300
+
+        var startY = 0f
+        var startParamY = 0
+        text.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startY = event.rawY
+                    startParamY = params.y
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.y = startParamY - (event.rawY - startY).toInt()
+                    windowManager.updateViewLayout(text, params)
+                }
+            }
+            true
+        }
+
+        windowManager.addView(text, params)
+        subtitle = text
+    }
+
+    override fun onDestroy() {
+        stopCapture()
+        mainHandler.removeCallbacksAndMessages(null)
+        subtitle?.let { windowManager.removeView(it) }
+        bubble?.let { windowManager.removeView(it) }
+        subtitle = null
+        bubble = null
+        super.onDestroy()
+    }
+}
