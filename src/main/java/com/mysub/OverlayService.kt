@@ -161,8 +161,14 @@ class OverlayService : Service() {
         val key = prefs.getString("key", "") ?: ""
         val model = (prefs.getString("model", "") ?: "").ifEmpty { "gemini-3.5-flash-lite" }
 
-        val prompt = "請把這段聲音裡的對白逐字聽寫出來，只輸出文字，不要加任何說明。" +
-                "如果只有音樂或雜音，什麼都不要輸出。"
+        val prompt = "這是一段影片的聲音。請聽出其中的對白，並翻譯成「台灣繁體中文」字幕。\n" +
+                "規則：\n" +
+                "1. 使用台灣慣用的詞彙，例如「影片」不是「视频」、「軟體」不是「软件」、「品質」不是「质量」。\n" +
+                "2. 一律使用繁體字，不可以出現簡體字。\n" +
+                "3. 口語自然、簡短，像電影字幕，不要逐字硬翻。\n" +
+                "4. 如果對白本來就是中文，直接用繁體中文寫出來。\n" +
+                "5. 只輸出字幕本身，不要加說明、不要加引號。\n" +
+                "6. 如果只有音樂、雜音或聽不清楚，什麼都不要輸出。"
 
         val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray()
             .put(JSONObject().put("text", prompt))
