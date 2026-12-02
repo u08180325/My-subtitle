@@ -42,18 +42,22 @@ import kotlin.math.sqrt
 
 data class Result(val orig: String, val zh: String, val error: String? = null)
 
+// 一個待辨識的工作：編號（越大越新）＋ 聲音
+data class Job(val id: Long, val pcm: ByteArray)
+
 class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var subtitle: TextView? = null
-    private var bubble: TextView? = null            // 懸浮的「字」按鈕
+    private var bubble: TextView? = null
     private var projection: MediaProjection? = null
     private var recorder: AudioRecord? = null
     @Volatile private var capturing = false
-    @Volatile private var paused = false            // 是否暫停中
+    @Volatile private var paused = false
     @Volatile private var lastZh = ""
+    @Volatile private var shownId = 0L              // 目前畫面上顯示的是第幾號工作
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val jobs = LinkedBlockingQueue<ByteArray>()
+    private val jobs = LinkedBlockingQueue<Job>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -89,10 +93,21 @@ class OverlayService : Service() {
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
     }
 
+    // 依照使用者選的檔位，回傳三個數字：最短長度、停頓多久算講完、最長長度（單位：毫秒）
+    private fun speedParams(): Triple<Int, Int, Int> {
+        val speed = getSharedPreferences("cfg", MODE_PRIVATE).getInt("speed", 1)
+        return when (speed) {
+            0 -> Triple(1200, 300, 3500)    // 快
+            2 -> Triple(3000, 600, 8000)    // 準
+            else -> Triple(2000, 450, 6000) // 平衡
+        }
+    }
+
     private fun startCapture(code: Int, data: Intent) {
         stopCapture()
         jobs.clear()
         lastZh = ""
+        shownId = 0L
         setPaused(false)
 
         val mpm = getSystemService(MediaProjectionManager::class.java)
@@ -124,19 +139,19 @@ class OverlayService : Service() {
         capturing = true
         setText("🎧 等待影片聲音…")
 
-        // 幫手 1：一直抓聲音，在停頓處切段
+        // 幫手 1：一直抓聲音，在停頓處切段，每段貼上編號
         Thread {
             val buffer = ShortArray(1600)
             val pcm = ByteArrayOutputStream()
             var totalMs = 0
             var silentMs = 0
             var voicedMs = 0
+            var nextId = 0L
             try {
                 while (capturing) {
                     val n = rec.read(buffer, 0, buffer.size)
                     if (n <= 0) continue
 
-                    // 暫停中：聲音照常讀掉，但全部丟棄，什麼都不累積、不傳出去
                     if (paused) {
                         pcm.reset(); totalMs = 0; silentMs = 0; voicedMs = 0
                         continue
@@ -154,11 +169,13 @@ class OverlayService : Service() {
                     totalMs += ms
                     if (volume > 350) { voicedMs += ms; silentMs = 0 } else silentMs += ms
 
-                    val cut = (totalMs >= 2000 && silentMs >= 450) || totalMs >= 6000
+                    val (minMs, quietMs, maxMs) = speedParams()      // 每次都看使用者目前選的檔位
+                    val cut = (totalMs >= minMs && silentMs >= quietMs) || totalMs >= maxMs
                     if (cut) {
                         if (voicedMs >= 300) {
                             while (jobs.size >= 2) jobs.poll()
-                            jobs.offer(pcm.toByteArray())
+                            nextId++
+                            jobs.offer(Job(nextId, pcm.toByteArray()))
                         }
                         pcm.reset(); totalMs = 0; silentMs = 0; voicedMs = 0
                     }
@@ -167,22 +184,33 @@ class OverlayService : Service() {
             }
         }.start()
 
-        // 幫手 2：寄給 Gemini，收到結果就顯示
-        Thread {
-            while (capturing) {
-                val chunk = jobs.poll(500, TimeUnit.MILLISECONDS) ?: continue
-                if (paused) continue                      // 暫停中就不寄
-                val r = recognize(chunk)
-                if (paused) continue                      // 等回信的時候被暫停了，結果也不顯示
-                when {
-                    r.error != null -> setText(r.error)
-                    r.zh.isNotEmpty() || r.orig.isNotEmpty() -> {
-                        if (r.zh.isNotEmpty()) lastZh = r.zh
-                        showResult(r.orig, r.zh)
+        // 幫手 2 和 3：兩個寄信員同時工作，誰先拿到工作誰就處理
+        repeat(2) {
+            Thread {
+                while (capturing) {
+                    val job = jobs.poll(500, TimeUnit.MILLISECONDS) ?: continue
+                    if (paused) continue
+                    val t0 = System.currentTimeMillis()
+                    val r = recognize(job.pcm)
+                    val took = System.currentTimeMillis() - t0       // 這次花了幾毫秒
+                    if (paused) continue
+
+                    when {
+                        r.error != null -> setText(r.error)
+                        r.zh.isNotEmpty() || r.orig.isNotEmpty() -> {
+                            // 一次只讓一個寄信員更新畫面；比畫面上更舊的結果就丟掉
+                            synchronized(this@OverlayService) {
+                                if (job.id >= shownId) {
+                                    shownId = job.id
+                                    if (r.zh.isNotEmpty()) lastZh = r.zh
+                                    showResult(r.orig, r.zh, took)
+                                }
+                            }
+                        }
                     }
                 }
-            }
-        }.start()
+            }.start()
+        }
     }
 
     private fun recognize(pcm: ByteArray): Result {
@@ -224,7 +252,7 @@ class OverlayService : Service() {
             val code = c.responseCode
             if (code != 200) {
                 val msg = when (code) {
-                    429 -> "⚠️ 額度用完了（429），稍等一下再試"
+                    429 -> "⚠️ 額度用完了（429），稍等一下再試，或改用「平衡／準」檔位"
                     400, 403 -> "⚠️ 金鑰可能不對（$code），請檢查"
                     404 -> "⚠️ 找不到模型「$model」，請檢查名稱"
                     else -> "⚠️ Gemini 錯誤 $code"
@@ -256,12 +284,13 @@ class OverlayService : Service() {
         return o.toByteArray()
     }
 
-    // 顯示字幕（套用主畫面的外觀設定）
-    private fun showResult(orig: String, zh: String) {
+    // 顯示字幕（套用外觀設定；開了除錯就在後面加上花費的毫秒數）
+    private fun showResult(orig: String, zh: String, tookMs: Long) {
         val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
         val size = prefs.getInt("size", 20)
         val bg = prefs.getInt("bg", 55)
         val bilingual = prefs.getBoolean("bilingual", true)
+        val debug = prefs.getBoolean("debug", false)
 
         val sb = SpannableStringBuilder()
         if (bilingual && orig.isNotEmpty()) {
@@ -271,6 +300,12 @@ class OverlayService : Service() {
             if (zh.isNotEmpty()) sb.append("\n")
         }
         sb.append(zh)
+        if (debug) {
+            val start = sb.length
+            sb.append("  ⏱${tookMs}ms")
+            sb.setSpan(RelativeSizeSpan(0.6f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(ForegroundColorSpan(Color.YELLOW), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
 
         mainHandler.post {
             subtitle?.let {
@@ -297,7 +332,6 @@ class OverlayService : Service() {
         mainHandler.post { subtitle?.text = s }
     }
 
-    // 暫停或繼續：字幕框跟著顯示／隱藏，按鈕換顏色
     private fun setPaused(p: Boolean) {
         paused = p
         mainHandler.post {
@@ -309,7 +343,6 @@ class OverlayService : Service() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    // 懸浮的「字」按鈕：點一下暫停／繼續，長按停止，可拖曳
     private fun addBubble() {
         val size = dp(48)
         val v = TextView(this)
@@ -325,17 +358,17 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT
         )
         p.gravity = Gravity.TOP or Gravity.START
-        p.x = resources.displayMetrics.widthPixels - size           // 一開始貼在右邊
+        p.x = resources.displayMetrics.widthPixels - size
         p.y = (resources.displayMetrics.heightPixels * 0.35).toInt()
 
-        val slop = ViewConfiguration.get(this).scaledTouchSlop      // 超過這個距離就算拖曳
+        val slop = ViewConfiguration.get(this).scaledTouchSlop
         var downX = 0f
         var downY = 0f
         var startX = 0
         var startY = 0
         var moved = false
         var longDone = false
-        val longPress = Runnable {                                  // 按住 0.7 秒 → 完全停止
+        val longPress = Runnable {
             longDone = true
             stopSelf()
         }
@@ -353,7 +386,7 @@ class OverlayService : Service() {
                     val dy = e.rawY - downY
                     if (!moved && (abs(dx) > slop || abs(dy) > slop)) {
                         moved = true
-                        mainHandler.removeCallbacks(longPress)      // 在拖曳，就不算長按
+                        mainHandler.removeCallbacks(longPress)
                     }
                     if (moved) {
                         p.x = (startX + dx).toInt()
@@ -364,7 +397,7 @@ class OverlayService : Service() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(longPress)
                     if (!moved && !longDone && e.action == MotionEvent.ACTION_UP) {
-                        setPaused(!paused)                          // 單純點一下 → 切換暫停
+                        setPaused(!paused)
                     }
                 }
             }
@@ -376,7 +409,6 @@ class OverlayService : Service() {
         updateBubble()
     }
 
-    // 開著＝亮黃色，暫停＝灰色
     private fun updateBubble() {
         val v = bubble ?: return
         val bg = GradientDrawable()
