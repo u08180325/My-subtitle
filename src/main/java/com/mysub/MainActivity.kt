@@ -19,6 +19,8 @@ import android.view.Gravity
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
@@ -142,7 +144,37 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("bilingual", checked).apply()
         }
         layout.addView(bilingual)
+        // ---------- 速度與準確度 ----------
+        val speedTitle = TextView(this)
+        speedTitle.text = "\n速度與準確度"
+        speedTitle.textSize = 18f
+        layout.addView(speedTitle)
 
+        val speedGroup = RadioGroup(this)
+        val labels = listOf(
+            "快（約 1～3 秒，較耗額度，偶爾斷句不準）",
+            "平衡（預設）",
+            "準（較慢，句子較完整）"
+        )
+        labels.forEachIndexed { i, label ->
+            val rb = RadioButton(this)
+            rb.text = label
+            rb.id = 1000 + i                      // 給每個選項一個編號
+            speedGroup.addView(rb)
+        }
+        speedGroup.check(1000 + prefs.getInt("speed", 1))
+        speedGroup.setOnCheckedChangeListener { _, id ->
+            prefs.edit().putInt("speed", id - 1000).apply()
+        }
+        layout.addView(speedGroup)
+
+        val debugSwitch = Switch(this)
+        debugSwitch.text = "顯示延遲（字幕後面加上花了幾毫秒）"
+        debugSwitch.isChecked = prefs.getBoolean("debug", false)
+        debugSwitch.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean("debug", checked).apply()
+        }
+        layout.addView(debugSwitch)
         val scroll = ScrollView(this)       // 讓畫面可以上下滑動
         scroll.addView(layout)
         setContentView(scroll)
