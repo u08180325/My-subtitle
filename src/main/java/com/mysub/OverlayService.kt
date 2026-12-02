@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
@@ -24,6 +26,8 @@ import android.text.style.RelativeSizeSpan
 import android.util.Base64
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.TextView
 import org.json.JSONArray
@@ -33,19 +37,21 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.sqrt
 
-// 辨識結果：原文、中文、錯誤訊息（沒出錯時 error 是 null）
 data class Result(val orig: String, val zh: String, val error: String? = null)
 
 class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var subtitle: TextView? = null
+    private var bubble: TextView? = null            // 懸浮的「字」按鈕
     private var projection: MediaProjection? = null
     private var recorder: AudioRecord? = null
     @Volatile private var capturing = false
-    @Volatile private var lastZh = ""          // 記住上一句字幕
+    @Volatile private var paused = false            // 是否暫停中
+    @Volatile private var lastZh = ""
     private val mainHandler = Handler(Looper.getMainLooper())
     private val jobs = LinkedBlockingQueue<ByteArray>()
 
@@ -53,7 +59,10 @@ class OverlayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startAsForeground()
-        if (subtitle == null) showSubtitle()
+        if (subtitle == null) {
+            showSubtitle()
+            addBubble()
+        }
 
         val code = intent?.getIntExtra("code", 0) ?: 0
         val data = intent?.getParcelableExtra<Intent>("data")
@@ -75,7 +84,7 @@ class OverlayService : Service() {
         val notification = Notification.Builder(this, "subtitle")
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .setContentTitle("我的字幕")
-            .setContentText("字幕執行中")
+            .setContentText("字幕執行中（點懸浮「字」暫停，長按停止）")
             .build()
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
     }
@@ -84,6 +93,7 @@ class OverlayService : Service() {
         stopCapture()
         jobs.clear()
         lastZh = ""
+        setPaused(false)
 
         val mpm = getSystemService(MediaProjectionManager::class.java)
         val mp = mpm.getMediaProjection(code, data)
@@ -126,6 +136,12 @@ class OverlayService : Service() {
                     val n = rec.read(buffer, 0, buffer.size)
                     if (n <= 0) continue
 
+                    // 暫停中：聲音照常讀掉，但全部丟棄，什麼都不累積、不傳出去
+                    if (paused) {
+                        pcm.reset(); totalMs = 0; silentMs = 0; voicedMs = 0
+                        continue
+                    }
+
                     var sum = 0.0
                     for (i in 0 until n) {
                         val s = buffer[i].toInt()
@@ -155,7 +171,9 @@ class OverlayService : Service() {
         Thread {
             while (capturing) {
                 val chunk = jobs.poll(500, TimeUnit.MILLISECONDS) ?: continue
+                if (paused) continue                      // 暫停中就不寄
                 val r = recognize(chunk)
+                if (paused) continue                      // 等回信的時候被暫停了，結果也不顯示
                 when {
                     r.error != null -> setText(r.error)
                     r.zh.isNotEmpty() || r.orig.isNotEmpty() -> {
@@ -215,116 +233,4 @@ class OverlayService : Service() {
             }
             val res = JSONObject(c.inputStream.bufferedReader().readText())
             val text = res.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")
-                ?.optJSONArray("parts")?.optJSONObject(0)?.optString("text").orEmpty()
-
-            // 從回答裡取出 { ... } 的部分，再拆成原文和中文
-            val start = text.indexOf('{')
-            val end = text.lastIndexOf('}')
-            if (start < 0 || end <= start) return Result("", "")
-            val j = JSONObject(text.substring(start, end + 1))
-            Result(j.optString("orig").trim(), j.optString("zh").trim())
-        } catch (e: Exception) {
-            if (capturing) Result("", "", "⚠️ 網路連線失敗") else Result("", "")
-        }
-    }
-
-    private fun toWav(pcm: ByteArray): ByteArray {
-        val o = ByteArrayOutputStream(pcm.size + 44)
-        fun int32(v: Int) { o.write(v and 0xff); o.write(v shr 8 and 0xff); o.write(v shr 16 and 0xff); o.write(v shr 24 and 0xff) }
-        fun int16(v: Int) { o.write(v and 0xff); o.write(v shr 8 and 0xff) }
-        o.write("RIFF".toByteArray()); int32(36 + pcm.size); o.write("WAVE".toByteArray())
-        o.write("fmt ".toByteArray()); int32(16); int16(1); int16(1)
-        int32(16000); int32(16000 * 2); int16(2); int16(16)
-        o.write("data".toByteArray()); int32(pcm.size); o.write(pcm)
-        return o.toByteArray()
-    }
-
-       private fun showResult(orig: String, zh: String) {
-        // 每次顯示前，先去小筆記本看使用者的設定
-        val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
-        val size = prefs.getInt("size", 20)
-        val bg = prefs.getInt("bg", 55)
-        val bilingual = prefs.getBoolean("bilingual", true)
-
-        val sb = SpannableStringBuilder()
-        if (bilingual && orig.isNotEmpty()) {
-            sb.append(orig)
-            sb.setSpan(RelativeSizeSpan(0.75f), 0, orig.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sb.setSpan(ForegroundColorSpan(Color.LTGRAY), 0, orig.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            if (zh.isNotEmpty()) sb.append("\n")
-        }
-        sb.append(zh)
-
-        mainHandler.post {
-            subtitle?.let {
-                it.textSize = size.toFloat()
-                it.setBackgroundColor(Color.argb(bg * 255 / 100, 0, 0, 0))
-                it.text = sb
-            }
-        }
-    }
-
-    private fun stopCapture() {
-        capturing = false
-        recorder?.let {
-            try { it.stop() } catch (e: Exception) {}
-            it.release()
-        }
-        recorder = null
-        val old = projection
-        projection = null
-        old?.stop()
-    }
-
-    private fun setText(s: String) {
-        mainHandler.post { subtitle?.text = s }
-    }
-
-    private fun showSubtitle() {
-        windowManager = getSystemService(WindowManager::class.java)
-
-        val text = TextView(this)
-        text.textSize = 20f
-        text.setTextColor(Color.WHITE)
-        text.setBackgroundColor(Color.argb(150, 0, 0, 0))
-        text.setPadding(40, 20, 40, 20)
-        text.gravity = Gravity.CENTER
-        text.maxWidth = (resources.displayMetrics.widthPixels * 0.9).toInt()
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        )
-        params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        params.y = 300
-
-        var startY = 0f
-        var startParamY = 0
-        text.setOnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    startY = event.rawY
-                    startParamY = params.y
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    params.y = startParamY - (event.rawY - startY).toInt()
-                    windowManager.updateViewLayout(text, params)
-                }
-            }
-            true
-        }
-
-        windowManager.addView(text, params)
-        subtitle = text
-    }
-
-    override fun onDestroy() {
-        stopCapture()
-        subtitle?.let { windowManager.removeView(it) }
-        subtitle = null
-        super.onDestroy()
-    }
-}
+                ?.optJSONArray("parts")?.optJ
