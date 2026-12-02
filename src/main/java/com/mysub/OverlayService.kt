@@ -240,14 +240,8 @@ class OverlayService : Service() {
     }
 
     // 顯示雙語字幕：原文在上（小、灰），中文在下（大、白）
-    private fun showResult(orig: String, zh: String) {
+       private fun showResult(orig: String, zh: String) {
         val sb = SpannableStringBuilder()
-        if (orig.isNotEmpty()) {
-            sb.append(orig)
-            sb.setSpan(RelativeSizeSpan(0.75f), 0, orig.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sb.setSpan(ForegroundColorSpan(Color.LTGRAY), 0, orig.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            if (zh.isNotEmpty()) sb.append("\n")
-        }
         sb.append(zh)
         mainHandler.post { subtitle?.text = sb }
     }
